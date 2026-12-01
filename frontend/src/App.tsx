@@ -22,6 +22,7 @@ function App() {
     isLoading,
     error,
     sendMessage,
+    stopGeneration,
     loadConversation,
     newConversation,
   } = useChat();
@@ -246,7 +247,7 @@ function App() {
             </button>
           )}
         </section>
-        <ChatInput onSend={handleSendMessage} disabled={isLoading} />
+        <ChatInput onSend={handleSendMessage} onStop={stopGeneration} disabled={isLoading} />
       </main>
     </div>
   );

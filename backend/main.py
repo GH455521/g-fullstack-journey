@@ -1,6 +1,8 @@
+import asyncio
 import json
 import uuid
 
+import httpx
 import requests
 from config.settings import OLLAMA_BASE_URL, OLLAMA_MODEL, OLLAMA_OPTIONS
 from config.system_prompt import SYSTEM_PROMPT
@@ -37,6 +39,7 @@ def startup_event():
 # =========================
 # 2. Ollama 配置在 config.settings.py
 # =========================
+
 
 # 定义前端发送的数据格式
 # =========================
@@ -100,6 +103,8 @@ def build_ollama_messages(conversation_id: str, user_message: str) -> list[dict]
         *history,
         {"role": "user", "content": user_message},
     ]
+
+
 # =========================
 # 增加统一的请求构造函数
 # =========================
@@ -112,8 +117,9 @@ def build_ollama_payload(messages: list[dict], stream: bool = False) -> dict:
         "model": OLLAMA_MODEL,
         "messages": messages,
         "stream": stream,
-        "options": OLLAMA_OPTIONS
+        "options": OLLAMA_OPTIONS,
     }
+
 
 # save_chat_turn() 则负责保存一轮完整对话。
 def save_chat_turn(conversation_id: str, user_message: str, ai_reply: str) -> None:
@@ -202,43 +208,57 @@ def chat_stream(request: ChatRequest):
     # 3. 构造 Ollama 请求
     payload = build_ollama_payload(messages, stream=True)
 
-    def generate():
+    async def generate():
         ollama_api_url = f"{OLLAMA_BASE_URL}/api/chat"
         full_reply = ""
         done_received = False
+        timeout = httpx.Timeout(connect=10, read=300, write=300, pool=10)
         try:
-            with requests.post(
-                ollama_api_url, json=payload, stream=True, timeout=(10, 300)
-            ) as response:
-                response.raise_for_status()
-                # 首先发送会话ID
-                yield format_sse({"type": "start", "conversation_id": conversation_id})
-                # 逐行读取 Ollama 的流式数据
-                for line in response.iter_lines():
-                    if not line:
-                        continue
-                    data = json.loads(line)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                # 建立与 Ollama 的流式连接
+                async with client.stream(
+                    "POST", ollama_api_url, json=payload
+                ) as response:
+                    response.raise_for_status()
+                    # 首先发送会话ID，通知前端本轮开始
+                    yield format_sse(
+                        {"type": "start", "conversation_id": conversation_id}
+                    )
+                    # 逐行读取 Ollama 的流式数据
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        data = json.loads(line)
 
-                    message = data.get("message", {})
-                    content = message.get("content", "")
-                    # 累计完整回答，并向前端发送 token
-                    if content:
-                        full_reply += content
-                        yield format_sse({"type": "token", "content": content})
-                    # Ollama 最后一条数据会标记 done
-                    if data.get("done"):
-                        done_received = True
-                        break
-            # 4. 只有成功生成完整回答才保存历史
-            if done_received and full_reply:
-                save_chat_turn(conversation_id, request.message, full_reply)
-            # 5. 通知前端本轮结束
-            yield format_sse({"type": "done", "conversation_id": conversation_id})
-        except requests.exceptions.Timeout:
+                        message = data.get("message", {})
+                        content = message.get("content", "")
+                        # 累计完整回答
+                        if content:
+                            full_reply += content
+                            # 向前端发送 token
+                            yield format_sse({"type": "token", "content": content})
+                        # Ollama 最后一条数据会标记 done，用来判断模型是否真正完成生成
+                        if data.get("done"):
+                            done_received = True
+                            break
+                # 4. 只有 Ollama 正常完成生成，才保存完整对话
+                if done_received and full_reply:
+                    save_chat_turn(conversation_id, request.message, full_reply)
+                # 5. 通知前端本轮结束
+                if done_received:
+                    yield format_sse(
+                        {"type": "done", "conversation_id": conversation_id}
+                    )
+        except asyncio.CancelledError:
+            # 客户段断开连接时，StreamingResponse 会取消生成任务
+            # 重新抛出取消异常，让 async with 关闭 Ollama 连接
+            # 不保存任何未完成的回答
+            raise
+        except httpx.TimeoutException:
             yield format_sse({"type": "error", "message": "模型响应超时"})
-        except requests.exceptions.ConnectionError:
+        except httpx.ConnectError:
             yield format_sse({"type": "error", "message": "无法连接 Ollama"})
-        except requests.exceptions.RequestException as exc:
+        except httpx.HTTPError as exc:
             # exc!s 等价于 str(exc)
             yield format_sse({"type": "error", "message": f"Ollama 请求失败: {exc!s}"})
         except (ValueError, json.JSONDecodeError):
