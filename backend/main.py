@@ -97,7 +97,9 @@ def build_ollama_messages(conversation_id: str, user_message: str) -> list[dict]
     构造发送给 Ollama 的完整消息列表。
     每次请求都添加系统提示词，然后添加历史消息和本轮用户消息。
     """
+    # 从 SQLite 数据库获取当前会话历史
     history = get_chat_history(conversation_id)
+    # (*history) 是 Python 的解包语法。它会把历史消息列表中的每一条消息展开，放到新列表中
     return [
         {"role": "assistant", "content": SYSTEM_PROMPT},
         *history,
@@ -208,6 +210,11 @@ def chat_stream(request: ChatRequest):
     # 3. 构造 Ollama 请求
     payload = build_ollama_payload(messages, stream=True)
 
+    # async def：定义异步函数。
+    # await：等待异步操作完成，但不会像普通同步等待那样阻塞整个事件循环。
+    # full_reply：保存完整的 AI 回答。
+    # done_received：记录 Ollama 是否真正完成生成。
+    # timeout：配置不同阶段的超时时间。
     async def generate():
         ollama_api_url = f"{OLLAMA_BASE_URL}/api/chat"
         full_reply = ""
@@ -225,6 +232,7 @@ def chat_stream(request: ChatRequest):
                         {"type": "start", "conversation_id": conversation_id}
                     )
                     # 逐行读取 Ollama 的流式数据
+                    # async for：持续读取模型回答
                     async for line in response.aiter_lines():
                         if not line:
                             continue
@@ -263,7 +271,7 @@ def chat_stream(request: ChatRequest):
             yield format_sse({"type": "error", "message": f"Ollama 请求失败: {exc!s}"})
         except (ValueError, json.JSONDecodeError):
             yield format_sse({"type": "error", "message": "解析模型返回数据失败"})
-
+    # 返回流式响应，StreamingResponse 是 FastAPI 提供的流式响应类
     return StreamingResponse(
         generate(),
         media_type="text/event-stream",

@@ -1,3 +1,4 @@
+// 负责和后端的网络通信、解析流式数据
 import type {
   ChatRequest,
   ChatResponse,
