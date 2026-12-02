@@ -12,6 +12,7 @@
     "qwen",
     "uvicorn",
     "venv",
+    "timespec",
     "httpx"
   ]
 }
